@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import javax.jms.IllegalStateException;
+import javax.jms.InvalidDestinationException;
 import javax.jms.JMSException;
 
 import org.apache.activemq.DestinationDoesNotExistException;
@@ -243,7 +244,7 @@ public abstract class AbstractRegion implements Region {
                     ConnectionContext originalContext = sub.getContext() != null ? sub.getContext() : context;
                     dest.addSubscription(originalContext, sub);
                     rc.add(sub);
-                } catch (SecurityException e) {
+                } catch (SecurityException | InvalidDestinationException e) {
                     if (sub.isWildcard()) {
                         LOG.debug("Subscription denied for {} to destination {}: {}",
                                 sub, dest.getActiveMQDestination(), e.getMessage());
@@ -405,7 +406,7 @@ public abstract class AbstractRegion implements Region {
                 try {
                     dest.addSubscription(context, sub);
                     removeList.add(dest);
-                } catch (SecurityException e){
+                } catch (SecurityException | InvalidDestinationException e){
                     if (sub.isWildcard()) {
                         LOG.debug("Subscription denied for {} to destination {}: {}",
                                 sub, dest.getActiveMQDestination(), e.getMessage());
