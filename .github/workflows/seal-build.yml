@@ -1,0 +1,293 @@
+# Sealed-libraries build for Apache ActiveMQ 5.16.x.
+# Upstream builds on Apache Jenkins only (see Jenkinsfile: JDK 1.8, Maven 3,
+# `mvn -U -B -e clean install -DskipTests` then `mvn -B -e -fae test`) and ships
+# no GitHub Actions CI, so this workflow translates that pipeline: the same JDK 8
+# toolchain, the same Maven reactor and the same default surefire configuration
+# (default `activemq.tests-quick` / `activemq.exclude-broken-tests` profiles),
+# split into parallel jobs so each one fits the runner time budget.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.9.5
+  MAVEN_OPTS: -Xmx2g
+  MVN_ARGS: -B -e -V -Dstyle.color=never -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false
+  # ActiveMQ's broker/network tests are timing-sensitive on 2-vCPU runners
+  # (receive timeouts, async dispatch races). Surefire re-runs a failed test up
+  # to 2 more times and reports it as a flake; a test failing all 3 runs still
+  # fails the build.
+  RERUN_ARGS: -Dsurefire.rerunFailingTestsCount=2
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Artifact leg: builds activemq-broker (+ its upstream reactor modules
+          # client / openwire-legacy) WITH their tests, and uploads the jars.
+          - name: broker-artifacts
+            modules: activemq-broker
+            artifact: true
+            shard: ""
+          - name: stomp
+            modules: activemq-stomp
+            shard: ""
+          - name: mqtt
+            modules: activemq-mqtt
+            shard: ""
+          - name: amqp
+            modules: activemq-amqp
+            shard: ""
+          - name: stores-web-spring
+            modules: activemq-kahadb-store,activemq-jdbc-store,activemq-spring,activemq-web
+            shard: ""
+          # activemq-unit-tests default suite, sharded by package. The shard value
+          # is a regex (relative to org/apache/activemq/) of the tests the shard
+          # KEEPS; everything else is appended to surefire's excludes.
+          - name: ut-bugs-amq1-3
+            modules: activemq-unit-tests
+            shard: "bugs/AMQ[1-3].*"
+          - name: ut-bugs-amq4
+            modules: activemq-unit-tests
+            shard: "bugs/AMQ4.*"
+          - name: ut-bugs-rest
+            modules: activemq-unit-tests
+            shard: "bugs/(?!AMQ[1-4]).*"
+          - name: ut-broker-top
+            modules: activemq-unit-tests
+            shard: "broker/[A-Z][^/]*"
+          - name: ut-broker-sub-a-p
+            modules: activemq-unit-tests
+            shard: "broker/[a-p].*"
+          - name: ut-broker-region-scheduler
+            modules: activemq-unit-tests
+            shard: "broker/(region|scheduler)/.*"
+          - name: ut-broker-store-util-virtual
+            modules: activemq-unit-tests
+            shard: "broker/(store|util|virtual)/.*"
+          - name: ut-usecases-a-l
+            modules: activemq-unit-tests
+            shard: "usecases/[A-L].*"
+          - name: ut-usecases-m-z
+            modules: activemq-unit-tests
+            shard: "usecases/(?![A-L]).*"
+          - name: ut-transport
+            modules: activemq-unit-tests
+            shard: "transport/.*"
+          - name: ut-store
+            modules: activemq-unit-tests
+            shard: "(store|leveldb)/.*"
+          - name: ut-network-a-m
+            modules: activemq-unit-tests
+            shard: "network/[A-M].*"
+          - name: ut-network-n-z
+            modules: activemq-unit-tests
+            shard: "network/(?![A-M]).*"
+          - name: ut-security
+            modules: activemq-unit-tests
+            shard: "security/.*"
+          - name: ut-misc
+            modules: activemq-unit-tests
+            shard: "MISC"
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/maven.tar.gz \
+            "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          tar -xzf /tmp/maven.tar.gz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Write shard excludes file
+        shell: bash
+        run: |
+          # Surefire rejects '!' in exclusion patterns, so the shard's complement
+          # is listed explicitly: every test source NOT in the shard is appended
+          # to surefire's excludes (the module's own includes/excludes still apply).
+          EXCL="$RUNNER_TEMP/shard-excludes.txt"
+          : > "$EXCL"
+          SHARD='${{ matrix.shard }}'
+          if [ -n "$SHARD" ]; then
+            (cd activemq-unit-tests/src/test/java && find . -name '*.java' | sed 's|^\./||' | sort) > "$RUNNER_TEMP/all-tests.txt"
+            if [ "$SHARD" = "MISC" ]; then
+              grep -P '^org/apache/activemq/(bugs|broker|usecases|transport|store|leveldb|network|security)/' "$RUNNER_TEMP/all-tests.txt" > "$EXCL"
+            else
+              grep -vP "^org/apache/activemq/(?:${SHARD})" "$RUNNER_TEMP/all-tests.txt" > "$EXCL"
+            fi
+            echo "shard '$SHARD': $(wc -l < "$RUNNER_TEMP/all-tests.txt") test sources, $(wc -l < "$EXCL") excluded from this shard"
+          fi
+
+      # Artifact leg: the release build (`package` runs compile, tests, jar and
+      # test-jar) of activemq-broker and the reactor modules it depends on.
+      - name: Build and test activemq-broker
+        if: matrix.artifact
+        shell: bash
+        run: |
+          FILTER='${{ inputs.test-filter }}'
+          TEST_ARGS=""
+          if [ -n "$FILTER" ]; then
+            TEST_ARGS="-Dtest=$FILTER -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          mvn $MVN_ARGS $RERUN_ARGS -fae package -pl ${{ matrix.modules }} -am $TEST_ARGS
+
+      # Test legs: build the reactor without tests (package + install:install,
+      # i.e. Jenkins' install -DskipTests step), then run the module's suite.
+      - name: Build reactor dependencies
+        if: ${{ !matrix.artifact }}
+        shell: bash
+        run: |
+          mvn $MVN_ARGS package install:install -DskipTests -pl ${{ matrix.modules }} -am
+
+      - name: Run tests
+        if: ${{ !matrix.artifact }}
+        shell: bash
+        run: |
+          FILTER='${{ inputs.test-filter }}'
+          TEST_ARGS="-Dsurefire.excludesFile=$RUNNER_TEMP/shard-excludes.txt"
+          if [ -n "$FILTER" ]; then
+            TEST_ARGS="-Dtest=$FILTER -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          mvn $MVN_ARGS $RERUN_ARGS -fae test -pl ${{ matrix.modules }} $TEST_ARGS
+
+      - name: Upload activemq-broker jars
+        if: matrix.artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: activemq-broker-jars
+          path: activemq-broker/target/activemq-broker-*.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          import os, re
+          SRC = {}
+          for jf in glob.glob("**/src/test/java/**/*.java", recursive=True):
+              SRC[jf.split("/src/test/java/", 1)[1][:-5].replace("/", ".")] = jf
+          def lines_of(cls):
+              jf = SRC.get(cls.split("$")[0])
+              return (jf, open(jf, errors="replace").read().splitlines()) if jf else (None, [])
+          def comment_before(L, i):
+              for k in range(i - 1, max(i - 8, -1), -1):
+                  t = L[k].strip().lstrip("/*").strip()
+                  if t.startswith(("import ", "package ", "}")):
+                      return ""
+                  if t and not t.startswith("@") and not t.startswith("throws"):
+                      return t[:120]
+              return ""
+          def skip_reason(cls, meth, msg):
+              # Surefire leaves @Ignore-without-value and assumption skips without a useful
+              # message; read the reason off the test source instead.
+              if msg and not msg.startswith("got:"):
+                  return msg
+              m = re.sub(r"\[.*$", "", meth or "")
+              chain, c = [], cls
+              for _ in range(4):
+                  jf, L = lines_of(c)
+                  if not jf:
+                      break
+                  chain.append((jf, L))
+                  ext = re.search(r"class\s+\w+(?:<[^>]*>)?\s+extends\s+([\w.]+)", "\n".join(L))
+                  if not ext:
+                      break
+                  sup = ext.group(1)
+                  c = sup if "." in sup else c.rsplit(".", 1)[0] + "." + sup
+                  if c not in SRC:
+                      c = next((k for k in SRC if k.endswith("." + sup.rsplit(".", 1)[-1])), c)
+              if not msg:
+                  for jf, L in chain[:1]:
+                      for i, l in enumerate(L):
+                          if re.search(r"\bvoid\s+%s\s*\(" % re.escape(m), l):
+                              for k in range(i - 1, max(i - 6, -1), -1):
+                                  if "@Ignore" in L[k]:
+                                      return "upstream @Ignore on %s:%d (%s)" % (os.path.basename(jf), k + 1, comment_before(L, k) or "no reason given upstream")
+                      for i, l in enumerate(L):
+                          if re.match(r"\s*@(org\.junit\.)?Ignore", l) and any("class " in x for x in L[i:i + 3]):
+                              return "upstream class-level @Ignore on %s:%d (%s)" % (os.path.basename(jf), i + 1, comment_before(L, i) or "no reason given upstream")
+                  return "upstream @Ignore (no reason given upstream)"
+              for jf, L in chain:
+                  for i, l in enumerate(L):
+                      if re.search(r"\bassume\w*\s*\(", l, re.I) and "import" not in l and not l.strip().startswith(("//", "*")):
+                          return "JUnit assumption not met for this parameter combination (%s): %s [%s]" % (os.path.basename(jf), l.strip()[:120], msg)
+              return "JUnit assumption not met [%s]" % msg
+          ntests = 0
+          skipped = {}
+          failed = []
+          flaky = []
+          failed_cls = set()
+          for f in sorted(glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True)):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print("unparseable report", f, e)
+                  continue
+              for tc in root.iter("testcase"):
+                  ntests += 1
+                  name = "%s.%s" % (tc.get("classname"), tc.get("name"))
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = skip_reason(tc.get("classname"), tc.get("name"), (s.get("message") or "").strip())
+                      skipped.setdefault(reason, []).append(name)
+                  if tc.find("failure") is not None or tc.find("error") is not None:
+                      failed.append(name)
+                      failed_cls.add(tc.get("classname"))
+                  elif tc.find("flakyFailure") is not None or tc.find("flakyError") is not None:
+                      flaky.append(name)
+          # Surefire redirects test output to files; show the tail for failures.
+          for n in sorted(failed_cls):
+              for out in glob.glob("**/target/surefire-reports/%s-output.txt" % n, recursive=True):
+                  print("==== tail of %s ====" % out)
+                  with open(out, errors="replace") as fh:
+                      print("".join(fh.readlines()[-120:]))
+          print("==== FAILED TESTS (%d) ====" % len(failed))
+          for n in failed:
+              print("FAILED", n)
+          print("==== FLAKY TESTS, failed then PASSED on surefire rerun (%d) ====" % len(flaky))
+          for n in flaky:
+              print("FLAKY-PASSED", n)
+          nskip = sum(len(v) for v in skipped.values())
+          print("==== SKIPPED TESTS (%d) ====" % nskip)
+          for reason, names in sorted(skipped.items()):
+              bycls = {}
+              for n in names:
+                  c, _, t = n.rpartition(".")
+                  bycls.setdefault(c.rsplit(".", 1)[-1] + "." + re.sub(r"\[.*$", "[*]", t), 0)
+                  bycls[c.rsplit(".", 1)[-1] + "." + re.sub(r"\[.*$", "[*]", t)] += 1
+              print("SKIPPED %d | reason: %s | tests: %s" % (len(names), reason[:260], ", ".join("%s x%d" % kv if kv[1] > 1 else kv[0] for kv in sorted(bycls.items()))))
+          passed = ntests - len(failed) - nskip
+          print("==== TEST SUMMARY (${{ matrix.name }}): tests=%d passed=%d (of which flaky-then-passed=%d) failed=%d skipped=%d ===="
+                % (ntests, passed, len(flaky), len(failed), nskip))
+          EOF

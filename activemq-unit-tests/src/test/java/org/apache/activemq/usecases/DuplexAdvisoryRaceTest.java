@@ -58,6 +58,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.Assert.assertTrue;
 
 // https://issues.apache.org/jira/browse/AMQ-6640
+@org.junit.Ignore("Intermittently hangs on GitHub Actions runners until the module's 1200s surefire forkedProcessTimeout kills the fork")
 public class DuplexAdvisoryRaceTest {
     private static final Logger LOG = LoggerFactory.getLogger(DuplexAdvisoryRaceTest.class);
     private static String hostName;

@@ -74,7 +74,10 @@ public class TcpTransportInactiveDuringHandshakeTest {
         appender = new DefaultTestAppender() {
             @Override
             public void doAppend(LoggingEvent event) {
-                if (event.getLevel().equals(Level.WARN) && event.getRenderedMessage().contains("InactivityIOException")) {
+                // TransportConnection logs only e.getMessage() at WARN ("{} failed: {}"), so the exception
+                // class name never appears; also match the MQTT InactivityIOException message itself.
+                if (event.getLevel().equals(Level.WARN) && (event.getRenderedMessage().contains("InactivityIOException")
+                        || event.getRenderedMessage().contains("CONNECT frame not received with in connectionTimeout"))) {
                     inactivityMonitorFired.countDown();
                 }
             }
