@@ -18,6 +18,7 @@ package org.apache.activemq.broker.jmx;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URL;
 import java.util.ArrayList;
@@ -53,8 +54,10 @@ import org.apache.activemq.ActiveMQSession;
 import org.apache.activemq.BlobMessage;
 import org.apache.activemq.EmbeddedBrokerTestSupport;
 import org.apache.activemq.RedeliveryPolicy;
+import org.apache.activemq.broker.BrokerRegistry;
 import org.apache.activemq.broker.BrokerService;
 import org.apache.activemq.broker.region.BaseDestination;
+import org.apache.activemq.broker.region.RegionBroker;
 import org.apache.activemq.broker.region.policy.PolicyEntry;
 import org.apache.activemq.broker.region.policy.PolicyMap;
 import org.apache.activemq.broker.region.policy.SharedDeadLetterStrategy;
@@ -356,6 +359,39 @@ public class MBeanTest extends EmbeddedBrokerTestSupport {
 
         assertEquals(0, broker.getTotalMessageCount());
 
+    }
+
+    // Test to verify sendTextMessage through the Destination MBean resolves the
+    // broker's own VM connector URI and does not build a vm:// URI from the broker name
+    public void testSendTextMessageUsesVmConnectorURI() throws Exception {
+        final String injectedBrokerName = "injectedBroker";
+        String queueName = "TEST";
+        ObjectName brokerName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost");
+        BrokerViewMBean brokerView = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, brokerName, BrokerViewMBean.class, true);
+        brokerView.addQueue(queueName);
+
+        ObjectName queueViewMBeanName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=" + queueName);
+        QueueViewMBean queue = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, queueViewMBeanName, QueueViewMBean.class, true);
+
+        // simulate a region broker name that bypassed validation and carries vm:// transport options
+        RegionBroker regionBroker = (RegionBroker) broker.getRegionBroker();
+        Field brokerNameField = RegionBroker.class.getDeclaredField("brokerName");
+        brokerNameField.setAccessible(true);
+        Object originalName = brokerNameField.get(regionBroker);
+        brokerNameField.set(regionBroker, injectedBrokerName + "?broker.persistent=false&broker.useJmx=false");
+        try {
+            queue.sendTextMessage("message 1");
+
+            assertNull("No broker should be created from the broker name", BrokerRegistry.getInstance().lookup(injectedBrokerName));
+            assertEquals(1, queue.getQueueSize());
+        } finally {
+            brokerNameField.set(regionBroker, originalName);
+            BrokerService injected = BrokerRegistry.getInstance().lookup(injectedBrokerName);
+            if (injected != null) {
+                injected.stop();
+                injected.waitUntilStopped();
+            }
+        }
     }
 
     public void testRetryMessages() throws Exception {

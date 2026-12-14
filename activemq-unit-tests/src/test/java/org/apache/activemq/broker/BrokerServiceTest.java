@@ -17,7 +17,9 @@
 package org.apache.activemq.broker;
 
 import java.io.File;
+import java.net.URI;
 
+import org.apache.activemq.broker.region.RegionBroker;
 import org.apache.activemq.network.NetworkConnector;
 import org.apache.activemq.store.PersistenceAdapter;
 import org.apache.activemq.util.LargeFile;
@@ -89,6 +91,71 @@ public class BrokerServiceTest extends TestCase {
         assertEquals( 1024 * 1024 * 1024, service.getSystemUsage().getMemoryUsage().getLimit() );
         assertEquals( 1024L * 1024 * 1024 * 50, service.getSystemUsage().getTempUsage().getLimit() );
         assertEquals( 1024L * 1024 * 1024 * 100, service.getSystemUsage().getStoreUsage().getLimit() );
+    }
+
+    public void testSetBrokerNameInvalidChars() {
+        final BrokerService brokerService = new BrokerService();
+
+        // All valid
+        brokerService.setBrokerName("valid");
+        assertEquals("valid", brokerService.getBrokerName());
+        brokerService.setBrokerName("valid123");
+        assertEquals("valid123", brokerService.getBrokerName());
+        brokerService.setBrokerName("this_is_valid");
+        assertEquals("this_is_valid", brokerService.getBrokerName());
+        brokerService.setBrokerName("this_123_valid");
+        assertEquals("this_123_valid", brokerService.getBrokerName());
+        brokerService.setBrokerName("valid-name123");
+        assertEquals("valid-name123", brokerService.getBrokerName());
+        brokerService.setBrokerName("1235.6789");
+        assertEquals("1235.6789", brokerService.getBrokerName());
+        brokerService.setBrokerName("valid:123");
+        assertEquals("valid:123", brokerService.getBrokerName());
+
+        // Test invalid names
+        brokerService.setBrokerName("abc?bad");
+        assertEquals("abc_bad", brokerService.getBrokerName());
+        brokerService.setBrokerName("#");
+        assertEquals("_", brokerService.getBrokerName());
+        brokerService.setBrokerName("?");
+        assertEquals("_", brokerService.getBrokerName());
+        brokerService.setBrokerName("invalid%");
+        assertEquals("invalid_", brokerService.getBrokerName());
+        brokerService.setBrokerName("\\");
+        assertEquals("_", brokerService.getBrokerName());
+        brokerService.setBrokerName("<>");
+        assertEquals("__", brokerService.getBrokerName());
+        brokerService.setBrokerName("abc=");
+        assertEquals("abc_", brokerService.getBrokerName());
+        brokerService.setBrokerName("name:abc=?bad");
+        assertEquals("name:abc__bad", brokerService.getBrokerName());
+    }
+
+    public void testRegionBrokerNameIsValidatedBrokerName() throws Exception {
+        final BrokerService service = new BrokerService();
+        service.setPersistent(false);
+        service.setUseJmx(false);
+        // a broker name carrying vm:// transport options must be sanitized
+        service.setBrokerName("injected?broker.persistent=false&broker.useJmx=false");
+        assertEquals("injected_broker.persistent_false_broker.useJmx_false", service.getBrokerName());
+
+        service.start();
+        try {
+            final RegionBroker regionBroker = (RegionBroker) service.getRegionBroker();
+            // the region broker name comes from the validated broker service name
+            assertEquals(service.getBrokerName(), regionBroker.getBrokerName());
+            assertEquals(new URI("vm://" + service.getBrokerName()), regionBroker.getVmConnectorURI());
+
+            // the region broker name must not be changeable once the broker is created
+            try {
+                RegionBroker.class.getMethod("setBrokerName", String.class);
+                fail("RegionBroker broker name must be immutable");
+            } catch (NoSuchMethodException expected) {
+                // expected
+            }
+        } finally {
+            service.stop();
+        }
     }
 
     @Test
