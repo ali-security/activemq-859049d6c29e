@@ -69,9 +69,14 @@ public class LogWriterFinder {
     public LogWriter newInstance(String logWriterName)
     throws IllegalAccessException, InstantiationException, IOException, ClassNotFoundException
     {
+        // the log writer name may not escape the configured directory
+        TypedFactoryFinder.resolvePath(path, logWriterName);
+
         Class clazz = (Class) classMap.get(logWriterName);
         if (clazz == null) {
             clazz = newInstance(doFindLogWriterProperties(logWriterName));
+            // no reason to cache if invalid so validate before caching
+            TypedFactoryFinder.validateClass(clazz, LogWriter.class, null);
             classMap.put(logWriterName, clazz);
         }
         return (LogWriter)clazz.newInstance();
