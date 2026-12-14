@@ -47,7 +47,7 @@ public class BrokerView implements BrokerViewMBean {
     public static final Set<String> DENIED_TRANSPORT_SCHEMES = Collections.unmodifiableSet(
             new LinkedHashSet<>(Arrays.asList("vm", "http",
             "multicast", "zeroconf", "discovery", "fanout", "mock", "peer", "failover",
-            "proxy", "reliable", "simple", "udp")));
+            "proxy", "reliable", "simple", "udp", "masterslave")));
 
     ManagedRegionBroker broker;
 
